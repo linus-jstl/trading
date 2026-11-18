@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from pydantic import SecretStr
+from pathlib import Path
 import pytest
 
 from trading.config import AppConfig, SecretsConfig, StrategyConfig
@@ -9,6 +10,7 @@ from trading.models import Bar, Order, Position, Signal, SignalSide
 from trading.runner import Runner
 from trading.strategies.sma_cross import SmaCrossStrategy
 from trading.strategy import Strategy
+from trading.store import TradingStore
 
 
 def _make_config(order_qty: int = 2, max_position_qty: int = 5) -> AppConfig:
@@ -100,9 +102,9 @@ class FakeRestClient:
 
 
 @pytest.mark.asyncio
-async def test_runner_ignores_bar_when_market_closed() -> None:
+async def test_runner_ignores_bar_when_market_closed(tmp_path: Path) -> None:
     rest = FakeRestClient(is_open=False)
-    runner = Runner(_make_config(), rest, FixedSignalStrategy("BUY"))
+    runner = Runner(_make_config(), rest, FixedSignalStrategy("BUY"), TradingStore(tmp_path / "test.db"))
 
     result = await runner.handle_bar(_make_bar())
     assert result is None
@@ -110,9 +112,9 @@ async def test_runner_ignores_bar_when_market_closed() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runner_submits_buy_order_within_limit() -> None:
+async def test_runner_submits_buy_order_within_limit(tmp_path: Path) -> None:
     rest = FakeRestClient(is_open=True, position_qty=2.0)
-    runner = Runner(_make_config(order_qty=2, max_position_qty=5), rest, FixedSignalStrategy("BUY"))
+    runner = Runner(_make_config(order_qty=2, max_position_qty=5), rest, FixedSignalStrategy("BUY"), TradingStore(tmp_path / "test.db"))
 
     result = await runner.handle_bar(_make_bar())
     assert result is not None
@@ -121,9 +123,9 @@ async def test_runner_submits_buy_order_within_limit() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runner_blocks_buy_exceeding_max_position() -> None:
+async def test_runner_blocks_buy_exceeding_max_position(tmp_path: Path) -> None:
     rest = FakeRestClient(is_open=True, position_qty=4.0)
-    runner = Runner(_make_config(order_qty=2, max_position_qty=5), rest, FixedSignalStrategy("BUY"))
+    runner = Runner(_make_config(order_qty=2, max_position_qty=5), rest, FixedSignalStrategy("BUY"), TradingStore(tmp_path / "test.db"))
 
     result = await runner.handle_bar(_make_bar())
     assert result is None
@@ -131,9 +133,9 @@ async def test_runner_blocks_buy_exceeding_max_position() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runner_blocks_sell_without_position() -> None:
+async def test_runner_blocks_sell_without_position(tmp_path: Path) -> None:
     rest = FakeRestClient(is_open=True, position_qty=0.0)
-    runner = Runner(_make_config(order_qty=2, max_position_qty=5), rest, FixedSignalStrategy("SELL"))
+    runner = Runner(_make_config(order_qty=2, max_position_qty=5), rest, FixedSignalStrategy("SELL"), TradingStore(tmp_path / "test.db"))
 
     result = await runner.handle_bar(_make_bar())
     assert result is None
@@ -141,9 +143,9 @@ async def test_runner_blocks_sell_without_position() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runner_caps_sell_qty_to_held_position() -> None:
+async def test_runner_caps_sell_qty_to_held_position(tmp_path: Path) -> None:
     rest = FakeRestClient(is_open=True, position_qty=1.0)
-    runner = Runner(_make_config(order_qty=5, max_position_qty=10), rest, FixedSignalStrategy("SELL"))
+    runner = Runner(_make_config(order_qty=5, max_position_qty=10), rest, FixedSignalStrategy("SELL"), TradingStore(tmp_path / "test.db"))
 
     result = await runner.handle_bar(_make_bar())
     assert result is not None
@@ -152,7 +154,7 @@ async def test_runner_caps_sell_qty_to_held_position() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runner_blocks_when_open_order_exists() -> None:
+async def test_runner_blocks_when_open_order_exists(tmp_path: Path) -> None:
     existing = Order(
         id="open-1",
         client_order_id="cid-1",
@@ -164,7 +166,7 @@ async def test_runner_blocks_when_open_order_exists() -> None:
         submitted_at=datetime(2026, 11, 18, 15, 30, 0, tzinfo=timezone.utc),
     )
     rest = FakeRestClient(is_open=True, position_qty=0.0, open_orders=[existing])
-    runner = Runner(_make_config(), rest, FixedSignalStrategy("BUY"))
+    runner = Runner(_make_config(), rest, FixedSignalStrategy("BUY"), TradingStore(tmp_path / "test.db"))
 
     result = await runner.handle_bar(_make_bar())
     assert result is None

@@ -8,6 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 PAPER_BASE_URL: Final[str] = "https://paper-api.alpaca.markets"
 DATA_BASE_URL: Final[str] = "https://data.alpaca.markets"
 IEX_STREAM_URL: Final[str] = "wss://stream.data.alpaca.markets/v2/iex"
+TRADE_STREAM_URL: Final[str] = "wss://paper-api.alpaca.markets/stream"
 
 
 class SecretsConfig(BaseSettings):
@@ -39,6 +40,7 @@ class AppConfig(BaseModel):
     max_position_qty: int = Field(..., gt=0)
     log_level: str = "INFO"
     log_file: str | None = "logs/trading.log"
+    db_path: str = "data/trading.db"
     strategy: StrategyConfig
     secrets: SecretsConfig
 
@@ -53,6 +55,10 @@ class AppConfig(BaseModel):
     @property
     def stream_url(self) -> str:
         return IEX_STREAM_URL
+
+    @property
+    def trade_stream_url(self) -> str:
+        return TRADE_STREAM_URL
 
 
 def load_config(config_path: Path = Path("config.toml")) -> AppConfig:

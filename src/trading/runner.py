@@ -5,6 +5,7 @@ from uuid import uuid4
 from trading.alpaca_rest import AlpacaApiError
 from trading.config import AppConfig
 from trading.models import Bar, Order, Position
+from trading.store import TradingStore
 from trading.strategy import Strategy
 
 logger = logging.getLogger(__name__)
@@ -26,14 +27,30 @@ class BrokerClient(Protocol):
 
 
 class Runner:
-    """Verarbeitet eingehende Minutenkerzen, prüft Risikoregeln und sendet Orders."""
+    """Verarbeitet eingehende Minutenkerzen, prüft Soft-Halt & Risikoregeln und sendet Orders."""
 
-    def __init__(self, config: AppConfig, rest: BrokerClient, strategy: Strategy) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        rest: BrokerClient,
+        strategy: Strategy,
+        store: TradingStore,
+    ) -> None:
         self._config = config
         self._rest = rest
         self._strategy = strategy
+        self._store = store
 
     async def handle_bar(self, bar: Bar) -> Order | None:
+        halted, halt_reason = self._store.is_halted()
+        if halted:
+            logger.info(
+                "Soft-Halt aktiv (%s) – Bar für %s wird nicht gehandelt.",
+                halt_reason or "kein Grund angegeben",
+                bar.symbol,
+            )
+            return None
+
         clock = await self._rest.get_clock()
         if not clock.get("is_open", False):
             logger.debug("Markt geschlossen – Bar für %s wird ignoriert.", bar.symbol)
@@ -51,10 +68,10 @@ class Runner:
         logger.info("[%s] %s -> %s (%s)", self._strategy.name, bar.symbol, signal.side, signal.reason)
 
         if any(o.symbol == bar.symbol for o in open_orders):
-            logger.warning(
-                "Order für %s blockiert: Es existiert bereits eine offene Order.",
-                bar.symbol,
-            )
+            msg = f"Order für {bar.symbol} blockiert: Es existiert bereits eine offene Order."
+            logger.warning(msg)
+            self._store.record_signal(signal, self._strategy.name, executed=False)
+            self._store.record_event("ORDER_BLOCKED", msg, level="WARNING")
             return None
 
         order_side: Literal["buy", "sell"]
@@ -62,23 +79,28 @@ class Runner:
 
         if signal.side == "BUY":
             if current_qty + self._config.order_qty > self._config.max_position_qty:
-                logger.warning(
-                    "BUY-Order für %s blockiert: Aktuell %.0f + %d überschreitet Maximum %d.",
-                    bar.symbol,
-                    current_qty,
-                    self._config.order_qty,
-                    self._config.max_position_qty,
+                msg = (
+                    f"BUY-Order für {bar.symbol} blockiert: Aktuell {current_qty:.0f} + "
+                    f"{self._config.order_qty} überschreitet Maximum {self._config.max_position_qty}."
                 )
+                logger.warning(msg)
+                self._store.record_signal(signal, self._strategy.name, executed=False)
+                self._store.record_event("RISK_BLOCKED", msg, level="WARNING")
                 return None
             order_side = "buy"
             qty = self._config.order_qty
-        else:  # SELL
+        else: 
             if current_qty <= 0:
-                logger.warning("SELL-Order für %s blockiert: Keine offene Position (Short-Schutz).", bar.symbol)
+                msg = f"SELL-Order für {bar.symbol} blockiert: Keine offene Position (Short-Schutz)."
+                logger.warning(msg)
+                self._store.record_signal(signal, self._strategy.name, executed=False)
+                self._store.record_event("RISK_BLOCKED", msg, level="WARNING")
                 return None
             qty = min(self._config.order_qty, int(current_qty))
             if qty <= 0:
-                logger.warning("SELL-Order für %s blockiert: Verkaufsmenge <= 0 (qty=%.4f).", bar.symbol, current_qty)
+                msg = f"SELL-Order für {bar.symbol} blockiert: Verkaufsmenge <= 0 (qty={current_qty:.4f})."
+                logger.warning(msg)
+                self._store.record_signal(signal, self._strategy.name, executed=False)
                 return None
             order_side = "sell"
 
@@ -90,15 +112,15 @@ class Runner:
                 qty=qty,
                 client_order_id=client_order_id,
             )
-            logger.info(
-                "Order gesendet: %s %d %s (id=%s, status=%s)",
-                order.side.upper(),
-                int(order.qty),
-                order.symbol,
-                order.id,
-                order.status,
-            )
+            self._store.record_signal(signal, self._strategy.name, executed=True)
+            self._store.upsert_order(order)
+            summary = f"Order gesendet: {order.side.upper()} {int(order.qty)} {order.symbol} (status={order.status})"
+            logger.info("%s [id=%s]", summary, order.id)
+            self._store.record_event("ORDER_SUBMITTED", summary)
             return order
         except AlpacaApiError as exc:
-            logger.error("Order für %s von Alpaca abgelehnt: %s", bar.symbol, exc)
+            self._store.record_signal(signal, self._strategy.name, executed=False)
+            err_msg = f"Order für {bar.symbol} von Alpaca abgelehnt: {exc}"
+            logger.error(err_msg)
+            self._store.record_event("ORDER_ERROR", err_msg, level="ERROR")
             return None

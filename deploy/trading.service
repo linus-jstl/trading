@@ -1,0 +1,22 @@
+[Unit]
+Description=Automatisierter Alpaca Paper-Trading-Dienst
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<DEIN_USER>
+Group=<DEIN_USER>
+WorkingDirectory=/home/<DEIN_USER>/trading
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/home/<DEIN_USER>/trading/.venv/bin/trading run --config /home/<DEIN_USER>/trading/config.toml
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

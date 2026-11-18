@@ -71,6 +71,76 @@ def clock(
 
 
 @app.command()
+def status(
+    config_file: Path = typer.Option(Path("config.toml"), "--config", "-c", help="Pfad zur config.toml"),
+) -> None:
+    """Zeigt den Gesamtstatus (Soft-Halt, Markt, Konto & letzte DB-Orders)."""
+    controller = _init_controller(config_file)
+    try:
+        info = asyncio.run(controller.get_status())
+    except AlpacaApiError as exc:
+        typer.secho(f"API-Fehler: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    bot_state = "PAUSIERT (SOFT-HALT)" if info["halted"] else "AKTIV"
+    market_state = "GEÖFFNET" if info["market_open"] else "GESCHLOSSEN"
+    typer.echo("=== Trading-Server Status ===")
+    typer.echo(f"Bot-Modus   : {bot_state}")
+    if info["halt_reason"]:
+        typer.echo(f"Halt-Grund  : {info['halt_reason']}")
+    typer.echo(f"US-Markt    : {market_state}")
+    typer.echo(f"Equity      : {info['equity']} $ (Buying Power: {info['buying_power']} $)")
+    typer.echo(f"Positionen  : {info['open_positions']}")
+    typer.echo(f"SQLite-DB   : {info['db_path']}")
+
+
+@app.command()
+def halt(
+    reason: str = typer.Option("Manueller Soft-Halt via CLI", "--reason", "-r", help="Grund für den Halt"),
+    config_file: Path = typer.Option(Path("config.toml"), "--config", "-c", help="Pfad zur config.toml"),
+) -> None:
+    """Aktiviert den Soft-Halt und storniert alle offenen Orders."""
+    controller = _init_controller(config_file)
+    try:
+        canceled_count = asyncio.run(controller.halt(reason=reason))
+    except AlpacaApiError as exc:
+        typer.secho(f"Fehler beim Stornieren offener Orders: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.secho(
+        f"Soft-Halt aktiviert ({reason}). {canceled_count} offene Order(s) storniert.",
+        fg=typer.colors.YELLOW,
+    )
+
+
+@app.command()
+def resume(
+    config_file: Path = typer.Option(Path("config.toml"), "--config", "-c", help="Pfad zur config.toml"),
+) -> None:
+    """Hebt den Soft-Halt auf und gibt das Trading wieder frei."""
+    controller = _init_controller(config_file)
+    controller.resume()
+    typer.secho("Soft-Halt aufgehoben. Trading ist wieder aktiv.", fg=typer.colors.GREEN)
+
+
+@app.command()
+def events(
+    limit: int = typer.Option(20, "--limit", "-n", min=1, max=200, help="Anzahl der letzten Events"),
+    config_file: Path = typer.Option(Path("config.toml"), "--config", "-c", help="Pfad zur config.toml"),
+) -> None:
+    """Zeigt die letzten Ereignisse aus der SQLite-Datenbank an."""
+    controller = _init_controller(config_file)
+    rows = controller.fetch_events(limit=limit)
+    if not rows:
+        typer.echo("Keine Events in der Datenbank vorhanden.")
+        return
+
+    typer.echo(f"=== Letzte {len(rows)} Events ===")
+    for r in rows:
+        typer.echo(f"[{r['timestamp']}] {r['level']:<7} | {r['event_type']:<15} | {r['message']}")
+
+
+@app.command()
 def positions(
     config_file: Path = typer.Option(Path("config.toml"), "--config", "-c", help="Pfad zur config.toml"),
 ) -> None:
@@ -101,9 +171,9 @@ def orders(
 ) -> None:
     """Zeigt Orders an (Standard: alle letzten, mit --open nur offene)."""
     controller = _init_controller(config_file)
-    status = "open" if open_only else "all"
+    status_filter = "open" if open_only else "all"
     try:
-        items = asyncio.run(controller.fetch_orders(status=status))
+        items = asyncio.run(controller.fetch_orders(status=status_filter))
     except AlpacaApiError as exc:
         typer.secho(f"API-Fehler: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from exc
@@ -112,7 +182,7 @@ def orders(
         typer.echo("Keine Orders gefunden.")
         return
 
-    typer.echo(f"=== Orders ({status}) ===")
+    typer.echo(f"=== Orders ({status_filter}) ===")
     for o in items:
         fill_info = f"@ {o.filled_avg_price:.2f} $" if o.filled_avg_price is not None else ""
         typer.echo(

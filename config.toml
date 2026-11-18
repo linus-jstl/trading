@@ -3,6 +3,7 @@ order_qty = 1
 max_position_qty = 10
 log_level = "INFO"
 log_file = "logs/trading.log"
+db_path = "data/trading.db"
 
 [strategy]
 name = "sma_cross"

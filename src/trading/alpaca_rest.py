@@ -81,6 +81,9 @@ class AlpacaRest:
                     logger.error("Alpaca Clientfehler %s auf %s: %s", response.status_code, path, response.text)
                     raise AlpacaApiError(f"HTTP {response.status_code}: {response.text}")
 
+                if response.status_code == 204 or not response.content:
+                    return None
+
                 return response.json()
 
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
@@ -114,6 +117,13 @@ class AlpacaRest:
         data = await self._request("GET", "/v2/orders", params={"status": status, "limit": limit})
         return [Order.from_alpaca(item) for item in data]
 
+    async def cancel_all_orders(self) -> list[dict[str, Any]]:
+        """Storniert alle offenen Orders im Paper-Account."""
+        data = await self._request("DELETE", "/v2/orders")
+        if isinstance(data, list):
+            return data
+        return []
+
     async def submit_market_order(
         self,
         symbol: str,
@@ -127,7 +137,7 @@ class AlpacaRest:
             "side": side.lower(),
             "type": "market",
             "time_in_force": "day",
-            "client_order_id": client_order_id[:48], 
+            "client_order_id": client_order_id[:48],
         }
         data = await self._request("POST", "/v2/orders", json=payload)
         return Order.from_alpaca(data)

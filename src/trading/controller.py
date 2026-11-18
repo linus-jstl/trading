@@ -1,3 +1,6 @@
+import asyncio
+import logging
+import signal
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -6,7 +9,11 @@ from trading.alpaca_stream import AlpacaStream, BarCallback
 from trading.config import AppConfig
 from trading.models import Order, Position, Quote
 from trading.runner import Runner
+from trading.store import TradingStore
 from trading.strategies.sma_cross import SmaCrossStrategy
+from trading.trade_stream import AlpacaTradeStream
+
+logger = logging.getLogger(__name__)
 
 
 class TradingController:
@@ -14,6 +21,7 @@ class TradingController:
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
+        self.store = TradingStore(config.db_path)
 
     async def fetch_account(self) -> dict[str, Any]:
         async with AlpacaRest(self.config) as rest:
@@ -43,12 +51,57 @@ class TradingController:
     ) -> Order:
         client_order_id = f"manual-{symbol.upper()}-{uuid4().hex[:8]}"
         async with AlpacaRest(self.config) as rest:
-            return await rest.submit_market_order(
+            order = await rest.submit_market_order(
                 symbol=symbol,
                 side=side,
                 qty=qty,
                 client_order_id=client_order_id,
             )
+            self.store.upsert_order(order)
+            self.store.record_event(
+                "MANUAL_ORDER",
+                f"Manuelle Order: {order.side.upper()} {int(order.qty)} {order.symbol} (status={order.status})",
+            )
+            return order
+
+    async def halt(self, reason: str = "Manueller Soft-Halt") -> int:
+        """Versetzt den Bot in Soft-Halt und storniert alle offenen Orders."""
+        async with AlpacaRest(self.config) as rest:
+            canceled = await rest.cancel_all_orders()
+        self.store.set_halted(True, reason=reason)
+        msg = f"Soft-Halt aktiviert ({reason}). {len(canceled)} offene Order(s) storniert."
+        logger.warning(msg)
+        self.store.record_event("HALT", msg, level="WARNING")
+        return len(canceled)
+
+    def resume(self) -> None:
+        """Hebt den Soft-Halt wieder auf."""
+        self.store.set_halted(False)
+        msg = "Soft-Halt aufgehoben. Trading ist wieder aktiv."
+        logger.info(msg)
+        self.store.record_event("RESUME", msg)
+
+    async def get_status(self) -> dict[str, Any]:
+        halted, halt_reason = self.store.is_halted()
+        async with AlpacaRest(self.config) as rest:
+            account_data, clock_data, positions_data = await asyncio.gather(
+                rest.get_account(),
+                rest.get_clock(),
+                rest.get_positions(),
+            )
+        return {
+            "halted": halted,
+            "halt_reason": halt_reason,
+            "market_open": bool(clock_data.get("is_open")),
+            "equity": account_data.get("equity"),
+            "buying_power": account_data.get("buying_power"),
+            "open_positions": len(positions_data),
+            "db_path": str(self.store.db_path),
+            "recent_orders": self.store.get_recent_orders(limit=5),
+        }
+
+    def fetch_events(self, limit: int = 20) -> list[dict[str, Any]]:
+        return self.store.get_recent_events(limit=limit)
 
     async def stream_bars(self, on_bar: BarCallback | None = None) -> None:
         stream = AlpacaStream(self.config, on_bar=on_bar)
@@ -60,7 +113,33 @@ class TradingController:
             slow=self.config.strategy.slow,
             name=self.config.strategy.name,
         )
+        self.store.record_event(
+            "BOT_START",
+            f"Trading-Runner gestartet (Strategie={strategy.name}, Symbole={self.config.symbols})",
+        )
+
         async with AlpacaRest(self.config) as rest:
-            runner = Runner(self.config, rest, strategy)
-            stream = AlpacaStream(self.config, on_bar=runner.handle_bar)
-            await stream.run()
+            runner = Runner(self.config, rest, strategy, self.store)
+            market_stream = AlpacaStream(self.config, on_bar=runner.handle_bar)
+            trade_stream = AlpacaTradeStream(self.config, store=self.store)
+
+            loop = asyncio.get_running_loop()
+
+            def _request_shutdown() -> None:
+                logger.info("Shutdown-Signal empfangen – beende Streams sauber...")
+                market_stream.stop()
+                trade_stream.stop()
+
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    loop.add_signal_handler(sig, _request_shutdown)
+                except NotImplementedError:
+                    pass
+
+            try:
+                await asyncio.gather(
+                    market_stream.run(),
+                    trade_stream.run(),
+                )
+            finally:
+                self.store.record_event("BOT_STOP", "Trading-Runner sauber beendet.")
