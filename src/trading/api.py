@@ -41,6 +41,10 @@ def create_app(controller: TradingController) -> FastAPI:
         title="Trading Server API",
         version=__version__,
         description="Interne REST-API für Steuerung, Monitoring und Flutter-Dashboard.",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        
     )
 
     app.add_middleware(
