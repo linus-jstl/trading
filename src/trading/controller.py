@@ -12,6 +12,9 @@ from trading.runner import Runner
 from trading.store import TradingStore
 from trading.strategies.sma_cross import SmaCrossStrategy
 from trading.trade_stream import AlpacaTradeStream
+from trading.runner import ManagedStrategy
+
+from trading.strategies import create_strategy
 
 logger = logging.getLogger(__name__)
 
@@ -107,24 +110,57 @@ class TradingController:
         stream = AlpacaStream(self.config, on_bar=on_bar)
         await stream.run()
 
-    async def run_bot(self) -> None:
-        strategy = SmaCrossStrategy(
-            fast=self.config.strategy.fast,
-            slow=self.config.strategy.slow,
-            name=self.config.strategy.name,
+    def _sync_wallets(self) -> None:
+        for strat_cfg in self.config.strategies:
+            self.store.sync_strategy_wallet(
+                strategy_id=strat_cfg.id,
+                strategy_type=strat_cfg.type,
+                allocated_budget=strat_cfg.budget,
+                enabled=strat_cfg.enabled,
+            )
+
+    def fetch_strategy_wallets(self) -> list[dict[str, Any]]:
+        self._sync_wallets()
+        wallets = self.store.get_all_strategy_wallets()
+        for w in wallets:
+            w["positions"] = self.store.get_all_strategy_positions(strategy_id=w["strategy_id"])
+        return wallets
+
+    def update_strategy_budget(self, strategy_id: str, new_budget: float) -> dict[str, Any]:
+        self._sync_wallets()
+        updated = self.store.set_strategy_budget(strategy_id, new_budget)
+        self.store.record_event(
+            "BUDGET_UPDATED",
+            f"Budget für '{strategy_id}' auf {new_budget:.2f} $ gesetzt (verfügbar: {updated['available_cash']:.2f} $).",
         )
+        return updated
+
+    async def run_bot(self) -> None:
+        self._sync_wallets()
+        managed_strategies: list[ManagedStrategy] = []
+        for strat_cfg in self.config.strategies:
+            if not strat_cfg.enabled:
+                continue
+            instance = create_strategy(
+                strategy_type=strat_cfg.type,
+                instance_id=strat_cfg.id,
+                params=strat_cfg.params,
+            )
+            managed_strategies.append(ManagedStrategy(config=strat_cfg, instance=instance))
+
+        active_names = [f"{m.config.id}({m.config.type}, {m.config.budget:.0f}$)" for m in managed_strategies]
         self.store.record_event(
             "BOT_START",
-            f"Trading-Runner gestartet (Strategie={strategy.name}, Symbole={self.config.symbols})",
+            f"Trading-Runner gestartet (Strategien={active_names}, Symbole={self.config.all_symbols})",
         )
 
         async with AlpacaRest(self.config) as rest:
-            runner = Runner(self.config, rest, strategy, self.store)
+            runner = Runner(self.config, rest, managed_strategies, self.store)
             market_stream = AlpacaStream(self.config, on_bar=runner.handle_bar)
             trade_stream = AlpacaTradeStream(self.config, store=self.store)
 
             loop = asyncio.get_running_loop()
-
+            
             def _request_shutdown() -> None:
                 logger.info("Shutdown-Signal empfangen – beende Streams sauber...")
                 market_stream.stop()

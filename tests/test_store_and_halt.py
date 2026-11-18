@@ -9,7 +9,7 @@ import pytest
 
 from trading.config import AppConfig, SecretsConfig, StrategyConfig
 from trading.models import Bar, Order, Position, Signal
-from trading.runner import Runner
+from trading.runner import ManagedStrategy, Runner
 from trading.store import TradingStore
 from trading.strategy import Strategy
 from trading.trade_stream import AlpacaTradeStream
@@ -89,8 +89,14 @@ def test_store_uses_wal_mode_and_persists_halt(tmp_path: Path) -> None:
 async def test_runner_respects_soft_halt_and_resumes(tmp_path: Path) -> None:
     cfg = _make_config(tmp_path / "trading.db")
     store = TradingStore(cfg.db_path)
+    store.sync_strategy_wallet("sma_cross", "sma_cross", 10000.0)
     rest = DummyRest()
-    runner = Runner(cfg, rest, AlwaysBuyStrategy(), store)
+    runner = Runner(
+        cfg,
+        rest,
+        [ManagedStrategy(cfg.strategies[0], AlwaysBuyStrategy())],
+        store,
+    )
 
     bar = Bar(
         symbol="SPY",
@@ -102,15 +108,13 @@ async def test_runner_respects_soft_halt_and_resumes(tmp_path: Path) -> None:
         volume=1000,
     )
 
-    # 1. Soft-Halt aktiv -> keine Order
     store.set_halted(True, reason="Test-Halt")
-    assert await runner.handle_bar(bar) is None
+    assert await runner.handle_bar(bar) == []
     assert len(rest.submitted) == 0
 
-    # 2. Resume -> Order wird wieder ausgeführt und in SQLite gespeichert
     store.set_halted(False)
-    order = await runner.handle_bar(bar)
-    assert order is not None
+    orders = await runner.handle_bar(bar)
+    assert len(orders) == 1
     assert len(rest.submitted) == 1
     saved_orders = store.get_recent_orders()
     assert len(saved_orders) == 1

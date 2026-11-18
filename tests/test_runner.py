@@ -1,16 +1,16 @@
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import SecretStr
-from pathlib import Path
 import pytest
 
 from trading.config import AppConfig, SecretsConfig, StrategyConfig
 from trading.models import Bar, Order, Position, Signal, SignalSide
-from trading.runner import Runner
+from trading.runner import ManagedStrategy, Runner
+from trading.store import TradingStore
 from trading.strategies.sma_cross import SmaCrossStrategy
 from trading.strategy import Strategy
-from trading.store import TradingStore
 
 
 def _make_config(order_qty: int = 2, max_position_qty: int = 5) -> AppConfig:
@@ -37,6 +37,24 @@ def _make_bar(close: float = 500.0, minute: int = 31) -> Bar:
         low=close - 1.0,
         close=close,
         volume=1000,
+    )
+
+
+def _seed_filled_buy(store: TradingStore, strategy_id: str, qty: float, price: float = 500.0) -> None:
+    store.upsert_order(
+        Order(
+            id=f"seed-buy-{strategy_id}-{int(qty)}",
+            client_order_id=f"{strategy_id}__SPY__1700000000__seed01",
+            symbol="SPY",
+            side="buy",
+            qty=qty,
+            type="market",
+            status="filled",
+            submitted_at=datetime(2026, 11, 18, 15, 30, 0, tzinfo=timezone.utc),
+            filled_at=datetime(2026, 11, 18, 15, 30, 1, tzinfo=timezone.utc),
+            filled_avg_price=price,
+        ),
+        strategy_id=strategy_id,
     )
 
 
@@ -103,61 +121,83 @@ class FakeRestClient:
 
 @pytest.mark.asyncio
 async def test_runner_ignores_bar_when_market_closed(tmp_path: Path) -> None:
+    cfg = _make_config()
+    store = TradingStore(tmp_path / "test.db")
+    store.sync_strategy_wallet("sma_cross", "sma_cross", 10000.0)
     rest = FakeRestClient(is_open=False)
-    runner = Runner(_make_config(), rest, FixedSignalStrategy("BUY"), TradingStore(tmp_path / "test.db"))
+    runner = Runner(cfg, rest, [ManagedStrategy(cfg.strategies[0], FixedSignalStrategy("BUY"))], store)
 
     result = await runner.handle_bar(_make_bar())
-    assert result is None
+    assert result == []
     assert len(rest.submitted_orders) == 0
 
 
 @pytest.mark.asyncio
 async def test_runner_submits_buy_order_within_limit(tmp_path: Path) -> None:
+    cfg = _make_config(order_qty=2, max_position_qty=5)
+    store = TradingStore(tmp_path / "test.db")
+    store.sync_strategy_wallet("sma_cross", "sma_cross", 10000.0)
     rest = FakeRestClient(is_open=True, position_qty=2.0)
-    runner = Runner(_make_config(order_qty=2, max_position_qty=5), rest, FixedSignalStrategy("BUY"), TradingStore(tmp_path / "test.db"))
+    runner = Runner(cfg, rest, [ManagedStrategy(cfg.strategies[0], FixedSignalStrategy("BUY"))], store)
 
     result = await runner.handle_bar(_make_bar())
-    assert result is not None
+    assert len(result) == 1
     assert rest.submitted_orders[0]["side"] == "buy"
     assert rest.submitted_orders[0]["qty"] == 2
 
 
 @pytest.mark.asyncio
 async def test_runner_blocks_buy_exceeding_max_position(tmp_path: Path) -> None:
+    cfg = _make_config(order_qty=2, max_position_qty=5)
+    store = TradingStore(tmp_path / "test.db")
+    store.sync_strategy_wallet("sma_cross", "sma_cross", 10000.0)
+    _seed_filled_buy(store, "sma_cross", qty=4.0)
+
     rest = FakeRestClient(is_open=True, position_qty=4.0)
-    runner = Runner(_make_config(order_qty=2, max_position_qty=5), rest, FixedSignalStrategy("BUY"), TradingStore(tmp_path / "test.db"))
+    runner = Runner(cfg, rest, [ManagedStrategy(cfg.strategies[0], FixedSignalStrategy("BUY"))], store)
 
     result = await runner.handle_bar(_make_bar())
-    assert result is None
+    assert result == []
     assert len(rest.submitted_orders) == 0
 
 
 @pytest.mark.asyncio
 async def test_runner_blocks_sell_without_position(tmp_path: Path) -> None:
+    cfg = _make_config(order_qty=2, max_position_qty=5)
+    store = TradingStore(tmp_path / "test.db")
+    store.sync_strategy_wallet("sma_cross", "sma_cross", 10000.0)
     rest = FakeRestClient(is_open=True, position_qty=0.0)
-    runner = Runner(_make_config(order_qty=2, max_position_qty=5), rest, FixedSignalStrategy("SELL"), TradingStore(tmp_path / "test.db"))
+    runner = Runner(cfg, rest, [ManagedStrategy(cfg.strategies[0], FixedSignalStrategy("SELL"))], store)
 
     result = await runner.handle_bar(_make_bar())
-    assert result is None
+    assert result == []
     assert len(rest.submitted_orders) == 0
 
 
 @pytest.mark.asyncio
 async def test_runner_caps_sell_qty_to_held_position(tmp_path: Path) -> None:
+    cfg = _make_config(order_qty=5, max_position_qty=10)
+    store = TradingStore(tmp_path / "test.db")
+    store.sync_strategy_wallet("sma_cross", "sma_cross", 10000.0)
+    _seed_filled_buy(store, "sma_cross", qty=2.0)
+
     rest = FakeRestClient(is_open=True, position_qty=1.0)
-    runner = Runner(_make_config(order_qty=5, max_position_qty=10), rest, FixedSignalStrategy("SELL"), TradingStore(tmp_path / "test.db"))
+    runner = Runner(cfg, rest, [ManagedStrategy(cfg.strategies[0], FixedSignalStrategy("SELL"))], store)
 
     result = await runner.handle_bar(_make_bar())
-    assert result is not None
+    assert len(result) == 1
     assert rest.submitted_orders[0]["side"] == "sell"
     assert rest.submitted_orders[0]["qty"] == 1
 
 
 @pytest.mark.asyncio
 async def test_runner_blocks_when_open_order_exists(tmp_path: Path) -> None:
+    cfg = _make_config()
+    store = TradingStore(tmp_path / "test.db")
+    store.sync_strategy_wallet("sma_cross", "sma_cross", 10000.0)
     existing = Order(
         id="open-1",
-        client_order_id="cid-1",
+        client_order_id="sma_cross__SPY__1700000000__open01",
         symbol="SPY",
         side="buy",
         qty=1.0,
@@ -166,23 +206,18 @@ async def test_runner_blocks_when_open_order_exists(tmp_path: Path) -> None:
         submitted_at=datetime(2026, 11, 18, 15, 30, 0, tzinfo=timezone.utc),
     )
     rest = FakeRestClient(is_open=True, position_qty=0.0, open_orders=[existing])
-    runner = Runner(_make_config(), rest, FixedSignalStrategy("BUY"), TradingStore(tmp_path / "test.db"))
+    runner = Runner(cfg, rest, [ManagedStrategy(cfg.strategies[0], FixedSignalStrategy("BUY"))], store)
 
     result = await runner.handle_bar(_make_bar())
-    assert result is None
+    assert result == []
     assert len(rest.submitted_orders) == 0
 
 
 def test_sma_cross_strategy_signals() -> None:
     strat = SmaCrossStrategy(fast=2, slow=3)
-    # 1. & 2. Bar: Warm-up -> HOLD
     assert strat.on_bar(_make_bar(100.0, 1), current_qty=0).side == "HOLD"
     assert strat.on_bar(_make_bar(98.0, 2), current_qty=0).side == "HOLD"
-    # 3. Bar: fast=(98+96)/2=97, slow=(100+98+96)/3=98 -> diff=-1 (initial) -> HOLD
     assert strat.on_bar(_make_bar(96.0, 3), current_qty=0).side == "HOLD"
-    # 4. Bar: fast=(96+104)/2=100, slow=(98+96+104)/3=99.33 -> diff=+0.67 (Bullish Cross!) -> BUY
     assert strat.on_bar(_make_bar(104.0, 4), current_qty=0).side == "BUY"
-    # 5. Bar: fast=(104+90)/2=97, slow=(96+104+90)/3=96.67 -> diff=+0.33 -> HOLD
     assert strat.on_bar(_make_bar(90.0, 5), current_qty=1).side == "HOLD"
-    # 6. Bar: fast=(90+88)/2=89, slow=(104+90+88)/3=94 -> diff=-5 (Bearish Cross!) -> SELL
     assert strat.on_bar(_make_bar(88.0, 6), current_qty=1).side == "SELL"

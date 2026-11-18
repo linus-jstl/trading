@@ -1,6 +1,6 @@
 from pathlib import Path
 import tomllib
-from typing import Final
+from typing import Any, Final
 
 from pydantic import BaseModel, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -22,6 +22,16 @@ class SecretsConfig(BaseSettings):
     alpaca_api_secret: SecretStr = Field(..., min_length=5)
 
 
+class StrategyInstanceConfig(BaseModel):
+    id: str = Field(..., min_length=1, pattern=r"^[a-zA-Z0-9_-]+$")
+    type: str = Field(..., min_length=1)
+    enabled: bool = True
+    budget: float = Field(..., gt=0)
+    symbols: list[str] = Field(default_factory=list)
+    order_qty: int = Field(1, gt=0)
+    max_position_qty: int = Field(10, gt=0)
+    params: dict[str, Any] = Field(default_factory=dict)
+
 class StrategyConfig(BaseModel):
     name: str = "sma_cross"
     fast: int = Field(10, gt=0)
@@ -33,16 +43,75 @@ class StrategyConfig(BaseModel):
             raise ValueError(f"'fast' ({self.fast}) muss kleiner als 'slow' ({self.slow}) sein.")
         return self
 
-
 class AppConfig(BaseModel):
-    symbols: list[str] = Field(..., min_length=1)
-    order_qty: int = Field(..., gt=0)
-    max_position_qty: int = Field(..., gt=0)
+    symbols: list[str] = Field(default_factory=lambda: ["SPY"])
+    order_qty: int = Field(1, gt=0)
+    max_position_qty: int = Field(10, gt=0)
     log_level: str = "INFO"
     log_file: str | None = "logs/trading.log"
     db_path: str = "data/trading.db"
-    strategy: StrategyConfig
+    strategies: list[StrategyInstanceConfig] = Field(default_factory=list)
     secrets: SecretsConfig
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_legacy_single_strategy(cls, data: Any) -> Any:
+        """Wandelt eine ältere [strategy]-Sektion oder StrategyConfig automatisch in [[strategies]] um."""
+        if isinstance(data, dict) and not data.get("strategies") and data.get("strategy") is not None:
+            raw_legacy = data["strategy"]
+            if isinstance(raw_legacy, StrategyConfig):
+                legacy = raw_legacy.model_dump()
+            elif isinstance(raw_legacy, dict):
+                legacy = dict(raw_legacy)
+            else:
+                return data
+
+            strat_type = str(legacy.pop("name", "sma_cross"))
+            data = dict(data)
+            data["strategies"] = [
+                {
+                    "id": strat_type,
+                    "type": strat_type,
+                    "enabled": True,
+                    "budget": 10000.0,
+                    "symbols": data.get("symbols", ["SPY"]),
+                    "order_qty": data.get("order_qty", 1),
+                    "max_position_qty": data.get("max_position_qty", 10),
+                    "params": legacy,
+                }
+            ]
+        return data
+
+    @model_validator(mode="after")
+    def validate_strategies(self) -> "AppConfig":
+        if not self.strategies:
+            raise ValueError("Mindestens eine Strategie muss in [[strategies]] konfiguriert sein.")
+
+        seen_ids: set[str] = set()
+        for strat in self.strategies:
+            if strat.id in seen_ids:
+                raise ValueError(f"Doppelte Strategie-ID in config.toml: '{strat.id}'")
+            seen_ids.add(strat.id)
+            if not strat.symbols:
+                strat.symbols = list(self.symbols)
+            strat.symbols = [s.upper() for s in strat.symbols]
+
+        self.symbols = [s.upper() for s in self.symbols]
+        return self
+
+    @property
+    def all_symbols(self) -> list[str]:
+        """Liefert alle eindeutigen Symbole über globale Config und aktive Strategien."""
+        merged: list[str] = []
+        for sym in self.symbols:
+            if sym not in merged:
+                merged.append(sym)
+        for strat in self.strategies:
+            if strat.enabled:
+                for sym in strat.symbols:
+                    if sym not in merged:
+                        merged.append(sym)
+        return merged
 
     @property
     def base_url(self) -> str:

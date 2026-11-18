@@ -11,8 +11,16 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def extract_strategy_id_from_client_order_id(client_order_id: str) -> str | None:
+    """Liest die strategy_id aus dem Format '<strategy_id>__<symbol>__<ts>__<rand>'."""
+    if "__" not in client_order_id:
+        return None
+    prefix = client_order_id.split("__", 1)[0].strip()
+    return prefix or None
+
+
 class TradingStore:
-    """SQLite-Persistenz im WAL-Modus für Bot-Zustand, Signale, Orders und Events."""
+    """SQLite-Persistenz im WAL-Modus für Bot-Zustand, Wallets, Signale, Orders und Events."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -46,6 +54,26 @@ class TradingStore:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS strategy_wallets (
+                    strategy_id TEXT PRIMARY KEY,
+                    strategy_type TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    allocated_budget REAL NOT NULL,
+                    available_cash REAL NOT NULL,
+                    reserved_cash REAL NOT NULL DEFAULT 0.0,
+                    realized_pl REAL NOT NULL DEFAULT 0.0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS strategy_positions (
+                    strategy_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    qty REAL NOT NULL DEFAULT 0.0,
+                    avg_entry_price REAL NOT NULL DEFAULT 0.0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (strategy_id, symbol)
+                );
+
                 CREATE TABLE IF NOT EXISTS signals (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     timestamp TEXT NOT NULL,
@@ -59,11 +87,13 @@ class TradingStore:
                 CREATE TABLE IF NOT EXISTS orders (
                     id TEXT PRIMARY KEY,
                     client_order_id TEXT NOT NULL,
+                    strategy_id TEXT,
                     symbol TEXT NOT NULL,
                     side TEXT NOT NULL,
                     qty REAL NOT NULL,
                     type TEXT NOT NULL,
                     status TEXT NOT NULL,
+                    reserved_amount REAL NOT NULL DEFAULT 0.0,
                     submitted_at TEXT NOT NULL,
                     filled_at TEXT,
                     filled_avg_price REAL,
@@ -82,6 +112,14 @@ class TradingStore:
                 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(id DESC);
                 """
             )
+            for alter_sql in (
+                "ALTER TABLE orders ADD COLUMN strategy_id TEXT",
+                "ALTER TABLE orders ADD COLUMN reserved_amount REAL NOT NULL DEFAULT 0.0",
+            ):
+                try:
+                    conn.execute(alter_sql)
+                except sqlite3.OperationalError:
+                    pass
 
             conn.execute(
                 """
@@ -123,6 +161,176 @@ class TradingStore:
             elif not halted:
                 conn.execute("DELETE FROM bot_state WHERE key = 'halt_reason'")
 
+
+    def sync_strategy_wallet(
+        self,
+        strategy_id: str,
+        strategy_type: str,
+        allocated_budget: float,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        """Legt ein Strategie-Wallet an oder passt das Budget bei Config-Änderung an."""
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM strategy_wallets WHERE strategy_id = ?",
+                (strategy_id,),
+            ).fetchone()
+
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO strategy_wallets (
+                        strategy_id, strategy_type, enabled, allocated_budget,
+                        available_cash, reserved_cash, realized_pl, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 0.0, 0.0, ?)
+                    """,
+                    (strategy_id, strategy_type, 1 if enabled else 0, allocated_budget, allocated_budget, now),
+                )
+            else:
+                delta = allocated_budget - float(existing["allocated_budget"])
+                new_available = max(0.0, float(existing["available_cash"]) + delta)
+                conn.execute(
+                    """
+                    UPDATE strategy_wallets
+                    SET strategy_type = ?,
+                        enabled = ?,
+                        allocated_budget = ?,
+                        available_cash = ?,
+                        updated_at = ?
+                    WHERE strategy_id = ?
+                    """,
+                    (strategy_type, 1 if enabled else 0, allocated_budget, new_available, now, strategy_id),
+                )
+
+            row = conn.execute(
+                "SELECT * FROM strategy_wallets WHERE strategy_id = ?",
+                (strategy_id,),
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def set_strategy_budget(self, strategy_id: str, new_budget: float) -> dict[str, Any]:
+        """Passt das Dollar-Budget einer bestehenden Strategie live an."""
+        if new_budget <= 0:
+            raise ValueError("Budget muss größer als 0 sein.")
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM strategy_wallets WHERE strategy_id = ?",
+                (strategy_id,),
+            ).fetchone()
+            if existing is None:
+                raise KeyError(f"Unbekannte Strategie-ID: '{strategy_id}'")
+
+            delta = new_budget - float(existing["allocated_budget"])
+            new_available = max(0.0, float(existing["available_cash"]) + delta)
+            conn.execute(
+                """
+                UPDATE strategy_wallets
+                SET allocated_budget = ?, available_cash = ?, updated_at = ?
+                WHERE strategy_id = ?
+                """,
+                (new_budget, new_available, now, strategy_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM strategy_wallets WHERE strategy_id = ?",
+                (strategy_id,),
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def get_strategy_wallet(self, strategy_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM strategy_wallets WHERE strategy_id = ?",
+                (strategy_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_all_strategy_wallets(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM strategy_wallets ORDER BY strategy_id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def get_strategy_position(self, strategy_id: str, symbol: str) -> dict[str, Any]:
+        clean_symbol = symbol.upper()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM strategy_positions WHERE strategy_id = ? AND symbol = ?",
+                (strategy_id, clean_symbol),
+            ).fetchone()
+            if row is None:
+                return {
+                    "strategy_id": strategy_id,
+                    "symbol": clean_symbol,
+                    "qty": 0.0,
+                    "avg_entry_price": 0.0,
+                }
+            return dict(row)
+
+    def get_all_strategy_positions(self, strategy_id: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if strategy_id:
+                rows = conn.execute(
+                    "SELECT * FROM strategy_positions WHERE strategy_id = ? AND qty > 0 ORDER BY symbol ASC",
+                    (strategy_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM strategy_positions WHERE qty > 0 ORDER BY strategy_id ASC, symbol ASC"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def reserve_cash_for_order(self, strategy_id: str, amount: float) -> None:
+        if amount <= 0:
+            return
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT available_cash, reserved_cash FROM strategy_wallets WHERE strategy_id = ?",
+                (strategy_id,),
+            ).fetchone()
+            if row is None:
+                return
+            available = float(row["available_cash"])
+            if available < amount:
+                raise ValueError(
+                    f"Nicht genügend Budget in '{strategy_id}': verfügbar {available:.2f} $, benötigt {amount:.2f} $"
+                )
+            conn.execute(
+                """
+                UPDATE strategy_wallets
+                SET available_cash = ?, reserved_cash = ?, updated_at = ?
+                WHERE strategy_id = ?
+                """,
+                (available - amount, float(row["reserved_cash"]) + amount, now, strategy_id),
+            )
+
+    def release_reserved_cash(self, strategy_id: str, amount: float) -> None:
+        if amount <= 0:
+            return
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT available_cash, reserved_cash FROM strategy_wallets WHERE strategy_id = ?",
+                (strategy_id,),
+            ).fetchone()
+            if row is None:
+                return
+            reserved = float(row["reserved_cash"])
+            release = min(reserved, amount)
+            conn.execute(
+                """
+                UPDATE strategy_wallets
+                SET available_cash = ?, reserved_cash = ?, updated_at = ?
+                WHERE strategy_id = ?
+                """,
+                (float(row["available_cash"]) + release, reserved - release, now, strategy_id),
+            )
+
+
     def record_signal(self, signal: Signal, strategy_name: str, executed: bool = False) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -140,17 +348,35 @@ class TradingStore:
                 ),
             )
 
-    def upsert_order(self, order: Order) -> None:
+    def upsert_order(
+        self,
+        order: Order,
+        strategy_id: str | None = None,
+        reserved_amount: float = 0.0,
+    ) -> None:
         now = _utc_now_iso()
+        resolved_strategy_id = strategy_id or extract_strategy_id_from_client_order_id(order.client_order_id)
         with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT status, strategy_id, reserved_amount FROM orders WHERE id = ?",
+                (order.id,),
+            ).fetchone()
+
+            prev_status = existing["status"] if existing else None
+            effective_strategy_id = resolved_strategy_id or (existing["strategy_id"] if existing else None)
+            effective_reserved = reserved_amount if reserved_amount > 0 else (
+                float(existing["reserved_amount"]) if existing else 0.0
+            )
+
             conn.execute(
                 """
                 INSERT INTO orders (
-                    id, client_order_id, symbol, side, qty, type, status,
-                    submitted_at, filled_at, filled_avg_price, updated_at
+                    id, client_order_id, strategy_id, symbol, side, qty, type, status,
+                    reserved_amount, submitted_at, filled_at, filled_avg_price, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    strategy_id = COALESCE(excluded.strategy_id, orders.strategy_id),
                     status = excluded.status,
                     filled_at = COALESCE(excluded.filled_at, orders.filled_at),
                     filled_avg_price = COALESCE(excluded.filled_avg_price, orders.filled_avg_price),
@@ -159,17 +385,139 @@ class TradingStore:
                 (
                     order.id,
                     order.client_order_id,
+                    effective_strategy_id,
                     order.symbol,
                     order.side,
                     order.qty,
                     order.type,
                     order.status,
+                    effective_reserved,
                     order.submitted_at.isoformat(),
                     order.filled_at.isoformat() if order.filled_at else None,
                     order.filled_avg_price,
                     now,
                 ),
             )
+
+            if effective_strategy_id and prev_status != order.status:
+                self._apply_order_status_to_wallet(
+                    conn=conn,
+                    strategy_id=effective_strategy_id,
+                    order=order,
+                    reserved_amount=effective_reserved,
+                    now=now,
+                )
+
+    def _apply_order_status_to_wallet(
+        self,
+        conn: sqlite3.Connection,
+        strategy_id: str,
+        order: Order,
+        reserved_amount: float,
+        now: str,
+    ) -> None:
+        wallet = conn.execute(
+            "SELECT * FROM strategy_wallets WHERE strategy_id = ?",
+            (strategy_id,),
+        ).fetchone()
+        if wallet is None:
+            return
+
+        status = order.status.lower()
+        side = order.side.lower()
+
+        if status == "filled" and order.filled_avg_price is not None:
+            fill_price = float(order.filled_avg_price)
+            fill_qty = float(order.qty)
+
+            if side == "buy":
+                actual_cost = fill_qty * fill_price
+                reserved_now = float(wallet["reserved_cash"])
+                release = min(reserved_now, reserved_amount)
+                new_available = max(0.0, float(wallet["available_cash"]) + release - actual_cost)
+                new_reserved = max(0.0, reserved_now - release)
+                conn.execute(
+                    """
+                    UPDATE strategy_wallets
+                    SET available_cash = ?, reserved_cash = ?, updated_at = ?
+                    WHERE strategy_id = ?
+                    """,
+                    (new_available, new_reserved, now, strategy_id),
+                )
+                conn.execute(
+                    "UPDATE orders SET reserved_amount = 0.0 WHERE id = ?",
+                    (order.id,),
+                )
+
+                pos = conn.execute(
+                    "SELECT qty, avg_entry_price FROM strategy_positions WHERE strategy_id = ? AND symbol = ?",
+                    (strategy_id, order.symbol),
+                ).fetchone()
+                old_qty = float(pos["qty"]) if pos else 0.0
+                old_avg = float(pos["avg_entry_price"]) if pos else 0.0
+                total_qty = old_qty + fill_qty
+                new_avg = ((old_qty * old_avg) + (fill_qty * fill_price)) / total_qty if total_qty > 0 else 0.0
+
+                conn.execute(
+                    """
+                    INSERT INTO strategy_positions (strategy_id, symbol, qty, avg_entry_price, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(strategy_id, symbol) DO UPDATE SET
+                        qty = excluded.qty,
+                        avg_entry_price = excluded.avg_entry_price,
+                        updated_at = excluded.updated_at
+                    """,
+                    (strategy_id, order.symbol, total_qty, new_avg, now),
+                )
+
+            elif side == "sell":
+                proceeds = fill_qty * fill_price
+                pos = conn.execute(
+                    "SELECT qty, avg_entry_price FROM strategy_positions WHERE strategy_id = ? AND symbol = ?",
+                    (strategy_id, order.symbol),
+                ).fetchone()
+                old_qty = float(pos["qty"]) if pos else 0.0
+                old_avg = float(pos["avg_entry_price"]) if pos else fill_price
+                sold_qty = min(old_qty, fill_qty) if old_qty > 0 else fill_qty
+                trade_pl = (fill_price - old_avg) * sold_qty
+
+                new_available = float(wallet["available_cash"]) + proceeds
+                new_realized_pl = float(wallet["realized_pl"]) + trade_pl
+                conn.execute(
+                    """
+                    UPDATE strategy_wallets
+                    SET available_cash = ?, realized_pl = ?, updated_at = ?
+                    WHERE strategy_id = ?
+                    """,
+                    (new_available, new_realized_pl, now, strategy_id),
+                )
+
+                remaining_qty = max(0.0, old_qty - fill_qty)
+                new_avg = old_avg if remaining_qty > 0 else 0.0
+                conn.execute(
+                    """
+                    INSERT INTO strategy_positions (strategy_id, symbol, qty, avg_entry_price, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(strategy_id, symbol) DO UPDATE SET
+                        qty = excluded.qty,
+                        avg_entry_price = excluded.avg_entry_price,
+                        updated_at = excluded.updated_at
+                    """,
+                    (strategy_id, order.symbol, remaining_qty, new_avg, now),
+                )
+
+        elif status in ("canceled", "expired", "rejected") and side == "buy" and reserved_amount > 0:
+            reserved_now = float(wallet["reserved_cash"])
+            release = min(reserved_now, reserved_amount)
+            conn.execute(
+                """
+                UPDATE strategy_wallets
+                SET available_cash = ?, reserved_cash = ?, updated_at = ?
+                WHERE strategy_id = ?
+                """,
+                (float(wallet["available_cash"]) + release, reserved_now - release, now, strategy_id),
+            )
+            conn.execute("UPDATE orders SET reserved_amount = 0.0 WHERE id = ?", (order.id,))
 
     def update_order_from_trade_update(self, order_payload: dict[str, Any]) -> None:
         order = Order.from_alpaca(order_payload)

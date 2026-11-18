@@ -5,7 +5,22 @@ log_level = "INFO"
 log_file = "logs/trading.log"
 db_path = "data/trading.db"
 
-[strategy]
-name = "sma_cross"
-fast = 10
-slow = 30
+[[strategies]]
+id = "sma_spy_main"
+type = "sma_cross"
+enabled = true
+budget = 2500.0
+symbols = ["SPY"]
+order_qty = 1
+max_position_qty = 5
+params = { fast = 10, slow = 30 }
+
+[[strategies]]
+id = "dip_aapl"
+type = "dip_buyer"
+enabled = true
+budget = 1500.0
+symbols = ["AAPL"]
+order_qty = 2
+max_position_qty = 6
+params = { drop_pct = 0.005, take_profit_pct = 0.01 }

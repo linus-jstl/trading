@@ -277,3 +277,50 @@ def run(
         raise typer.Exit(code=1) from exc
     except KeyboardInterrupt:
         typer.echo("\nRunner durch Benutzer beendet.")
+
+@app.command()
+def strategies(
+    config_file: Path = typer.Option(Path("config.toml"), "--config", "-c", help="Pfad zur config.toml"),
+) -> None:
+    """Zeigt alle Strategien samt eigenem Budget, Kasse, P/L und virtuellen Positionen."""
+    controller = _init_controller(config_file)
+    wallets = controller.fetch_strategy_wallets()
+    if not wallets:
+        typer.echo("Keine Strategien konfiguriert.")
+        return
+
+    typer.echo("=== Strategie-Budgets & Wallets ===")
+    for w in wallets:
+        state = "AKTIV" if w["enabled"] else "DEAKTIVIERT"
+        typer.echo(
+            f"{w['strategy_id']:<16} [{w['strategy_type']}] ({state}) | "
+            f"Budget: {w['allocated_budget']:>8.2f} $ | "
+            f"Frei: {w['available_cash']:>8.2f} $ | "
+            f"Reserviert: {w['reserved_cash']:>7.2f} $ | "
+            f"Realisiert P/L: {w['realized_pl']:>+7.2f} $"
+        )
+        for pos in w.get("positions", []):
+            typer.echo(
+                f"   -> Position: {pos['symbol']} | Qty: {pos['qty']:.2f} @ {pos['avg_entry_price']:.2f} $"
+            )
+
+
+@app.command()
+def budget(
+    strategy_id: str = typer.Argument(..., help="ID der Strategie aus config.toml"),
+    amount: float = typer.Argument(..., help="Neues Gesamtbudget in USD"),
+    config_file: Path = typer.Option(Path("config.toml"), "--config", "-c", help="Pfad zur config.toml"),
+) -> None:
+    """Passt das Dollar-Budget einer Strategie live in SQLite an."""
+    controller = _init_controller(config_file)
+    try:
+        updated = controller.update_strategy_budget(strategy_id, amount)
+    except (KeyError, ValueError) as exc:
+        typer.secho(f"Fehler: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.secho(
+        f"Budget für '{strategy_id}' auf {updated['allocated_budget']:.2f} $ aktualisiert "
+        f"(frei verfügbar: {updated['available_cash']:.2f} $).",
+        fg=typer.colors.GREEN,
+    )

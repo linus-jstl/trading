@@ -1,9 +1,10 @@
 from collections import deque
 
 from trading.models import Bar, Signal
+from trading.strategies.registry import register_strategy
 from trading.strategy import Strategy
 
-
+@register_strategy("sma_cross")
 class SmaCrossStrategy(Strategy):
     """Einfache SMA-Crossover-Strategie als Referenz-Implementierung."""
 

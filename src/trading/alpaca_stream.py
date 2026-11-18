@@ -38,7 +38,7 @@ class AlpacaStream:
         self._url = config.stream_url
         self._api_key = config.secrets.alpaca_api_key.get_secret_value()
         self._api_secret = config.secrets.alpaca_api_secret.get_secret_value()
-        self._symbols = [s.upper() for s in config.symbols]
+        self._symbols = [s.upper() for s in config.all_symbols]
         self._on_bar = on_bar
         self._connect_fn = connect_fn or websockets.connect
         self._base_backoff = base_backoff
