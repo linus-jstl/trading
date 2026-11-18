@@ -1,11 +1,11 @@
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 from typing import Any, Iterator
 
-from trading.models import Order, Signal
+from trading.models import Order, Signal, Bar
 
 
 def _utc_now_iso() -> str:
@@ -115,6 +115,19 @@ class TradingStore:
                     message TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS bars_history (
+                    symbol TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    open REAL NOT NULL,
+                    high REAL NOT NULL,
+                    low REAL NOT NULL,
+                    close REAL NOT NULL,
+                    volume INTEGER NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'live',
+                    PRIMARY KEY (symbol, timestamp)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_bars_history_symbol_ts ON bars_history(symbol, timestamp DESC);
                 CREATE INDEX IF NOT EXISTS idx_orders_submitted ON orders(submitted_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(id DESC);
                 """
@@ -627,3 +640,94 @@ class TradingStore:
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def save_bar(self, bar: Bar, source: str = "live") -> None:
+        """Speichert eine einzelne Minutenkerze (idempotent nach Symbol + UTC-Zeitstempel)."""
+        self.save_bars([bar], source=source)
+
+    def save_bars(self, bars: Sequence[Bar], source: str = "historical") -> int:
+        """Speichert mehrere Minutenkerzen atomar in bars_history."""
+        rows = [
+            (
+                b.symbol.upper(),
+                b.timestamp.astimezone(timezone.utc).isoformat(),
+                float(b.open),
+                float(b.high),
+                float(b.low),
+                float(b.close),
+                int(b.volume),
+                source,
+            )
+            for b in bars
+        ]
+        if not rows:
+            return 0
+
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO bars_history (symbol, timestamp, open, high, low, close, volume, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(symbol, timestamp) DO UPDATE SET
+                    open = excluded.open,
+                    high = excluded.high,
+                    low = excluded.low,
+                    close = excluded.close,
+                    volume = excluded.volume,
+                    source = CASE
+                        WHEN bars_history.source = 'live' THEN 'live'
+                        ELSE excluded.source
+                    END
+                """,
+                rows,
+            )
+        return len(rows)
+
+    def get_recent_bars(self, symbol: str, limit: int = 200) -> list[Bar]:
+        """Liefert die letzten N Kerzen eines Symbols in chronologischer Reihenfolge (alt -> neu)."""
+        clean_symbol = symbol.strip().upper()
+        if limit <= 0:
+            return []
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT symbol, timestamp, open, high, low, close, volume
+                FROM bars_history
+                WHERE symbol = ?
+                ORDER BY timestamp DESC
+                LIMIT ?
+                """,
+                (clean_symbol, limit),
+            ).fetchall()
+
+        bars = [
+            Bar(
+                symbol=str(r["symbol"]),
+                timestamp=datetime.fromisoformat(str(r["timestamp"])),
+                open=float(r["open"]),
+                high=float(r["high"]),
+                low=float(r["low"]),
+                close=float(r["close"]),
+                volume=int(r["volume"]),
+            )
+            for r in reversed(rows)
+        ]
+        return bars
+
+    def get_bars_stats(self) -> list[dict[str, Any]]:
+        """Gibt pro Symbol die Anzahl gespeicherter Kerzen sowie den Zeitraum zurück."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    symbol,
+                    COUNT(*) AS count,
+                    MIN(timestamp) AS first_timestamp,
+                    MAX(timestamp) AS last_timestamp
+                FROM bars_history
+                GROUP BY symbol
+                ORDER BY symbol ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]

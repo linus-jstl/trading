@@ -35,3 +35,8 @@ enabled = true
 host = "127.0.0.1"
 port = 8000
 cors_origins = ["*"]
+
+[warmup]
+enabled = true
+min_bars = 200
+lookback_days = 5

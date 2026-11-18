@@ -360,3 +360,60 @@ def api(
         port=controller.config.api.port,
         log_level=controller.config.log_level.lower(),
     )
+
+@app.command()
+def backfill(
+    symbol: str | None = typer.Option(None, "--symbol", "-s", help="Optional einzelnes Symbol (z. B. SPY)"),
+    days: int = typer.Option(5, "--days", "-d", min=1, max=365, help="Rückblick in Tagen"),
+    limit: int = typer.Option(1000, "--limit", "-l", min=1, max=10000, help="Maximale Anzahl Kerzen pro Symbol"),
+    config_file: Path = typer.Option(Path("config.toml"), "--config", "-c", help="Pfad zur config.toml"),
+) -> None:
+    """Lädt historische 1-Minuten-Kerzen von Alpaca nach und speichert sie in SQLite."""
+    controller = _init_controller(config_file)
+    symbols = [symbol.upper()] if symbol else None
+    try:
+        results = asyncio.run(controller.backfill_bars(symbols=symbols, lookback_days=days, limit=limit))
+    except AlpacaApiError as exc:
+        typer.secho(f"API-Fehler beim Backfill: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.secho("=== Historischer Kerzen-Backfill ===", fg=typer.colors.GREEN)
+    for item in results:
+        typer.echo(
+            f"{item['symbol']:<8} | Gespeichert: {item['saved']:>4} Kerzen | "
+            f"Von: {item['first_timestamp'] or '-'} | Bis: {item['last_timestamp'] or '-'}"
+        )
+
+
+@app.command()
+def bars(
+    symbol: str | None = typer.Option(None, "--symbol", "-s", help="Einzelnes Symbol für Kerzen-Details"),
+    limit: int = typer.Option(15, "--limit", "-l", min=1, max=500, help="Anzahl der letzten Kerzen"),
+    config_file: Path = typer.Option(Path("config.toml"), "--config", "-c", help="Pfad zur config.toml"),
+) -> None:
+    """Zeigt gespeicherte historische Kerzen oder die Datenbank-Statistik pro Symbol."""
+    controller = _init_controller(config_file)
+    if symbol is None:
+        stats = controller.fetch_bars_stats()
+        if not stats:
+            typer.echo("Noch keine Kerzen in bars_history gespeichert.")
+            return
+        typer.echo("=== Gespeicherte Minutenkerzen (bars_history) ===")
+        for row in stats:
+            typer.echo(
+                f"{row['symbol']:<8} | Anzahl: {row['count']:>6} | "
+                f"Erste: {row['first_timestamp']} | Letzte: {row['last_timestamp']}"
+            )
+        return
+
+    recent = controller.fetch_recent_bars(symbol=symbol, limit=limit)
+    if not recent:
+        typer.echo(f"Keine gespeicherten Kerzen für {symbol.upper()} gefunden.")
+        return
+
+    typer.echo(f"=== Letzte {len(recent)} Kerzen für {symbol.upper()} ===")
+    for b in recent:
+        typer.echo(
+            f"[{b['timestamp']}] O: {b['open']:>8.2f} | H: {b['high']:>8.2f} | "
+            f"L: {b['low']:>8.2f} | C: {b['close']:>8.2f} | Vol: {b['volume']}"
+        )

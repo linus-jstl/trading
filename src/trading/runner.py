@@ -52,6 +52,8 @@ class Runner:
         self._budget_controller = budget_controller
 
     async def handle_bar(self, bar: Bar) -> list[Order]:
+        self._store.save_bar(bar, source="live")
+        
         halted, halt_reason = self._store.is_halted()
         if halted:
             logger.info(

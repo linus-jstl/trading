@@ -1,11 +1,12 @@
 import asyncio
 import logging
 from typing import Any, Literal
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
 from trading.config import AppConfig
-from trading.models import Order, Position, Quote
+from trading.models import Order, Position, Quote, Bar
 
 logger = logging.getLogger(__name__)
 
@@ -147,3 +148,51 @@ class AlpacaRest:
         url = f"{self._data_base_url}/v2/stocks/{clean_symbol}/quotes/latest"
         data = await self._request("GET", url, params={"feed": "iex"})
         return Quote.from_alpaca(data["quote"], symbol=clean_symbol)
+
+    async def get_historical_bars(
+        self,
+        symbol: str,
+        limit: int = 200,
+        lookback_days: int = 5,
+        timeframe: str = "1Min",
+    ) -> list[Bar]:
+        """Lädt historische Minutenkerzen über Alpaca Data REST (IEX-Feed) inkl. Paging."""
+        clean_symbol = symbol.strip().upper()
+        if limit <= 0:
+            return []
+
+        now_utc = datetime.now(timezone.utc)
+        start_utc = now_utc - timedelta(days=lookback_days)
+
+        collected: list[Bar] = []
+        page_token: str | None = None
+
+        while len(collected) < limit:
+            batch_limit = min(1000, limit - len(collected))
+            params: dict[str, Any] = {
+                "timeframe": timeframe,
+                "feed": "iex",
+                "limit": batch_limit,
+                "start": start_utc.isoformat(),
+                "end": now_utc.isoformat(),
+                "sort": "asc",
+            }
+            if page_token:
+                params["page_token"] = page_token
+
+            data = await self._request(
+                "GET",
+                f"{self._data_base_url}/v2/stocks/{clean_symbol}/bars",
+                params=params,
+            )
+
+            raw_bars = data.get("bars") or []
+            for item in raw_bars:
+                collected.append(Bar.from_alpaca(item, symbol=clean_symbol))
+                
+            page_token = data.get("next_page_token")
+            if not page_token or not raw_bars:
+                break
+
+        collected.sort(key=lambda b: b.timestamp)
+        return collected[-limit:]

@@ -36,9 +36,10 @@ class Bar:
     volume: int
 
     @classmethod
-    def from_alpaca(cls, payload: dict[str, Any]) -> "Bar":
+    def from_alpaca(cls, payload: dict[str, Any], symbol: str | None = None) -> "Bar":
+        resolved_symbol = symbol if symbol is not None else str(payload["S"])
         return cls(
-            symbol=str(payload["S"]),
+            symbol=resolved_symbol,
             timestamp=parse_utc_timestamp(str(payload["t"])),
             open=float(payload["o"]),
             high=float(payload["h"]),

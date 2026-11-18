@@ -53,6 +53,11 @@ class StrategyConfig(BaseModel):
             raise ValueError(f"'fast' ({self.fast}) muss kleiner als 'slow' ({self.slow}) sein.")
         return self
 
+class WarmupConfig(BaseModel):
+    enabled: bool = True
+    min_bars: int = Field(200, ge=0, le=10000)
+    lookback_days: int = Field(5, ge=1, le=365)
+
 class AppConfig(BaseModel):
     symbols: list[str] = Field(default_factory=lambda: ["SPY"])
     order_qty: int = Field(1, gt=0)
@@ -64,6 +69,7 @@ class AppConfig(BaseModel):
     secrets: SecretsConfig
     budget_controller: BudgetControllerConfig = Field(default_factory=BudgetControllerConfig)
     api: ApiConfig = Field(default_factory=ApiConfig)
+    warmup: WarmupConfig = Field(default_factory=WarmupConfig)
 
     @model_validator(mode="after")
     def validate_api_security(self) -> "AppConfig":

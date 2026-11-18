@@ -4,7 +4,7 @@ import signal
 from typing import Any, Literal
 from uuid import uuid4
 
-from trading.alpaca_rest import AlpacaRest
+from trading.alpaca_rest import AlpacaRest, AlpacaApiError
 from trading.alpaca_stream import AlpacaStream, BarCallback
 from trading.config import AppConfig
 from trading.models import Order, Position, Quote
@@ -153,6 +153,96 @@ class TradingController:
     def fetch_signals(self, limit: int = 20) -> list[dict[str, Any]]:
         return self.store.get_recent_signals(limit=limit)
 
+    def fetch_bars_stats(self) -> list[dict[str, Any]]:
+        return self.store.get_bars_stats()
+
+    def fetch_recent_bars(self, symbol: str, limit: int = 100) -> list[dict[str, Any]]:
+        bars = self.store.get_recent_bars(symbol=symbol, limit=limit)
+        return [b.to_dict() for b in bars]
+
+    async def backfill_bars(
+        self,
+        symbols: list[str] | None = None,
+        lookback_days: int | None = None,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        """Lädt historische Minutenkerzen über Alpaca Data REST und speichert sie in SQLite."""
+        target_symbols = [s.strip().upper() for s in (symbols or self.config.all_symbols)]
+        days = lookback_days if lookback_days is not None else self.config.warmup.lookback_days
+        results: list[dict[str, Any]] = []
+
+        async with AlpacaRest(self.config) as rest:
+            for sym in target_symbols:
+                fetched = await rest.get_historical_bars(
+                    symbol=sym,
+                    limit=limit,
+                    lookback_days=days,
+                )
+                saved_count = self.store.save_bars(fetched, source="historical")
+                results.append(
+                    {
+                        "symbol": sym,
+                        "fetched": len(fetched),
+                        "saved": saved_count,
+                        "first_timestamp": fetched[0].timestamp.isoformat() if fetched else None,
+                        "last_timestamp": fetched[-1].timestamp.isoformat() if fetched else None,
+                    }
+                )
+
+        self.store.record_event(
+            "BARS_BACKFILL",
+            f"Historische Kerzen nachgeladen: {[(r['symbol'], r['saved']) for r in results]}",
+        )
+        return results
+
+    async def warmup_strategies(
+        self,
+        rest: Any,
+        managed_strategies: list[ManagedStrategy],
+    ) -> dict[str, int]:
+        """Lädt beim Serverstart historische Kerzen und wärmt alle aktiven Strategien vor."""
+        if not self.config.warmup.enabled or not managed_strategies:
+            return {}
+
+        needed_per_symbol: dict[str, int] = {}
+        for managed in managed_strategies:
+            strat_symbols = managed.config.symbols or self.config.symbols
+            req_bars = max(self.config.warmup.min_bars, managed.instance.warmup_bars_needed)
+            for sym in strat_symbols:
+                clean = sym.upper()
+                needed_per_symbol[clean] = max(needed_per_symbol.get(clean, 0), req_bars)
+
+        warmed_counts: dict[str, int] = {}
+        for sym, needed in sorted(needed_per_symbol.items()):
+            try:
+                fetched = await rest.get_historical_bars(
+                    symbol=sym,
+                    limit=needed,
+                    lookback_days=self.config.warmup.lookback_days,
+                )
+                self.store.save_bars(fetched, source="historical")
+            except AlpacaApiError as exc:
+                logger.warning(
+                    "Historischer Abruf für %s fehlgeschlagen (%s) – nutze lokalen SQLite-Cache.",
+                    sym,
+                    exc,
+                )
+
+            history = self.store.get_recent_bars(symbol=sym, limit=needed)
+            warmed_counts[sym] = len(history)
+            if not history:
+                continue
+
+            for managed in managed_strategies:
+                strat_symbols = [s.upper() for s in (managed.config.symbols or self.config.symbols)]
+                if sym in strat_symbols:
+                    managed.instance.warm_up(history)
+
+        summary = ", ".join(f"{sym}={cnt}" for sym, cnt in warmed_counts.items())
+        logger.info("Strategie-Warm-up abgeschlossen (%s Kerzen).", summary or "keine")
+        self.store.record_event("WARMUP_COMPLETE", f"Strategie-Warm-up abgeschlossen ({summary}).")
+        return warmed_counts
+
     async def run_bot(self) -> None:
         self._sync_wallets()
         managed_strategies: list[ManagedStrategy] = []
@@ -173,6 +263,7 @@ class TradingController:
         )
 
         async with AlpacaRest(self.config) as rest:
+            await self.warmup_strategies(rest, managed_strategies)
             runner = Runner(self.config, rest, managed_strategies, self.store, budget_controller=self.budget_controller)
             market_stream = AlpacaStream(self.config, on_bar=runner.handle_bar)
             trade_stream = AlpacaTradeStream(self.config, store=self.store)

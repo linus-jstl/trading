@@ -30,6 +30,10 @@ class StrategyToggleRequest(BaseModel):
 class HaltRequest(BaseModel):
     reason: str = Field("Soft-Halt via API", min_length=1, max_length=200)
 
+class BackfillRequest(BaseModel):
+    symbols: list[str] | None = None
+    lookback_days: int = Field(5, ge=1, le=365)
+    limit: int = Field(1000, ge=1, le=10000)
 
 def create_app(controller: TradingController) -> FastAPI:
     """Erstellt die interne FastAPI-Anwendung auf Basis des TradingControllers."""
@@ -175,5 +179,28 @@ def create_app(controller: TradingController) -> FastAPI:
     @app.get("/api/v1/signals", dependencies=[Depends(verify_token)], tags=["Logs"])
     def get_signals(limit: int = Query(30, ge=1, le=200)) -> list[dict[str, Any]]:
         return controller.fetch_signals(limit=limit)
+
+    @app.get("/api/v1/bars/stats", dependencies=[Depends(verify_token)], tags=["Marktdaten"])
+    def get_bars_stats() -> list[dict[str, Any]]:
+        return controller.fetch_bars_stats()
+
+    @app.get("/api/v1/bars/{symbol}", dependencies=[Depends(verify_token)], tags=["Marktdaten"])
+    def get_bars_for_symbol(
+        symbol: str,
+        limit: int = Query(100, ge=1, le=2000),
+    ) -> list[dict[str, Any]]:
+        return controller.fetch_recent_bars(symbol=symbol, limit=limit)
+
+    @app.post("/api/v1/bars/backfill", dependencies=[Depends(verify_token)], tags=["Marktdaten"])
+    async def trigger_bars_backfill(payload: BackfillRequest) -> dict[str, Any]:
+        try:
+            results = await controller.backfill_bars(
+                symbols=payload.symbols,
+                lookback_days=payload.lookback_days,
+                limit=payload.limit,
+            )
+            return {"backfilled": results}
+        except AlpacaApiError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     return app

@@ -1,4 +1,5 @@
 from collections import deque
+from collections.abc import Sequence
 
 from trading.models import Bar, Signal
 from trading.strategies.registry import register_strategy
@@ -80,3 +81,12 @@ class SmaCrossStrategy(Strategy):
             reason=f"Kein Crossover (fast={fast_sma:.2f}, slow={slow_sma:.2f})",
             timestamp=bar.timestamp,
         )
+
+    @property
+    def warmup_bars_needed(self) -> int:
+        return self.slow + 5
+
+    def warm_up(self, bars: Sequence[Bar]) -> int:
+        self._closes.clear()
+        self._prev_diff.clear()
+        return super().warm_up(bars)
