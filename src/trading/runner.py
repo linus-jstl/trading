@@ -8,6 +8,7 @@ from trading.config import AppConfig, StrategyInstanceConfig
 from trading.models import Bar, Order, Position
 from trading.store import TradingStore
 from trading.strategy import Strategy
+from trading.budget_controller import BudgetController
 
 logger = logging.getLogger(__name__)
 
@@ -42,11 +43,13 @@ class Runner:
         rest: BrokerClient,
         strategies: list[ManagedStrategy],
         store: TradingStore,
+        budget_controller: BudgetController | None = None,
     ) -> None:
         self._config = config
         self._rest = rest
         self._strategies = strategies
         self._store = store
+        self._budget_controller = budget_controller
 
     async def handle_bar(self, bar: Bar) -> list[Order]:
         halted, halt_reason = self._store.is_halted()
@@ -124,6 +127,11 @@ class Runner:
         reserved_cash = 0.0
 
         if signal.side == "BUY":
+            if self._budget_controller is not None and self._budget_controller.enabled:
+                self._budget_controller.ausgleichen(
+                    market_prices={bar.symbol: bar.close},
+                    reason=f"Neueroeffnung {bar.symbol} durch '{strategy_id}'",
+                )
             if strat_qty + strat_cfg.order_qty > strat_cfg.max_position_qty:
                 msg = (
                     f"[{strategy_id}] BUY blockiert: Stückzahl {strat_qty:.0f} + {strat_cfg.order_qty} "

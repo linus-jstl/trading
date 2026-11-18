@@ -21,12 +21,15 @@ class SecretsConfig(BaseSettings):
     alpaca_api_key: SecretStr = Field(..., min_length=5)
     alpaca_api_secret: SecretStr = Field(..., min_length=5)
 
+class BudgetControllerConfig(BaseModel):
+    enabled: bool = False
 
 class StrategyInstanceConfig(BaseModel):
     id: str = Field(..., min_length=1, pattern=r"^[a-zA-Z0-9_-]+$")
     type: str = Field(..., min_length=1)
     enabled: bool = True
     budget: float = Field(..., gt=0)
+    target_pct: float | None = Field(None, gt=0, le=100)
     symbols: list[str] = Field(default_factory=list)
     order_qty: int = Field(1, gt=0)
     max_position_qty: int = Field(10, gt=0)
@@ -52,6 +55,7 @@ class AppConfig(BaseModel):
     db_path: str = "data/trading.db"
     strategies: list[StrategyInstanceConfig] = Field(default_factory=list)
     secrets: SecretsConfig
+    budget_controller: BudgetControllerConfig = Field(default_factory=BudgetControllerConfig)
 
     @model_validator(mode="before")
     @classmethod
@@ -95,6 +99,20 @@ class AppConfig(BaseModel):
             if not strat.symbols:
                 strat.symbols = list(self.symbols)
             strat.symbols = [s.upper() for s in strat.symbols]
+
+        enabled_strats = [s for s in self.strategies if s.enabled]
+        if enabled_strats:
+            explicit_pcts = [s.target_pct for s in enabled_strats if s.target_pct is not None]
+            if explicit_pcts:
+                total_pct = sum(explicit_pcts)
+                if total_pct > 100.0 + 1e-6:
+                    raise ValueError(
+                        f"Summe von 'target_pct' aller aktiven Strategien darf 100% nicht überschreiten (ist {total_pct:.2f}%)."
+                    )
+            else:
+                total_budget = sum(s.budget for s in enabled_strats)
+                for s in enabled_strats:
+                    s.target_pct = round((s.budget / total_budget) * 100.0, 4)
 
         self.symbols = [s.upper() for s in self.symbols]
         return self

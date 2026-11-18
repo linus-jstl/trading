@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,9 +23,14 @@ def extract_strategy_id_from_client_order_id(client_order_id: str) -> str | None
 class TradingStore:
     """SQLite-Persistenz im WAL-Modus für Bot-Zustand, Wallets, Signale, Orders und Events."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(
+        self,
+        db_path: str | Path,
+        on_position_closed: Callable[[str, str], None] | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.on_position_closed = on_position_closed
         self.init_db()
 
     @contextmanager
@@ -62,7 +68,8 @@ class TradingStore:
                     available_cash REAL NOT NULL,
                     reserved_cash REAL NOT NULL DEFAULT 0.0,
                     realized_pl REAL NOT NULL DEFAULT 0.0,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    target_pct REAL
                 );
 
                 CREATE TABLE IF NOT EXISTS strategy_positions (
@@ -115,6 +122,7 @@ class TradingStore:
             for alter_sql in (
                 "ALTER TABLE orders ADD COLUMN strategy_id TEXT",
                 "ALTER TABLE orders ADD COLUMN reserved_amount REAL NOT NULL DEFAULT 0.0",
+                "ALTER TABLE strategy_wallets ADD COLUMN target_pct REAL",
             ):
                 try:
                     conn.execute(alter_sql)
@@ -161,12 +169,12 @@ class TradingStore:
             elif not halted:
                 conn.execute("DELETE FROM bot_state WHERE key = 'halt_reason'")
 
-
     def sync_strategy_wallet(
         self,
         strategy_id: str,
         strategy_type: str,
         allocated_budget: float,
+        target_pct: float | None = None,
         enabled: bool = True,
     ) -> dict[str, Any]:
         """Legt ein Strategie-Wallet an oder passt das Budget bei Config-Änderung an."""
@@ -182,11 +190,19 @@ class TradingStore:
                     """
                     INSERT INTO strategy_wallets (
                         strategy_id, strategy_type, enabled, allocated_budget,
-                        available_cash, reserved_cash, realized_pl, updated_at
+                        available_cash, reserved_cash, realized_pl, updated_at, target_pct
                     )
-                    VALUES (?, ?, ?, ?, ?, 0.0, 0.0, ?)
+                    VALUES (?, ?, ?, ?, ?, 0.0, 0.0, ?, ?)
                     """,
-                    (strategy_id, strategy_type, 1 if enabled else 0, allocated_budget, allocated_budget, now),
+                    (
+                        strategy_id,
+                        strategy_type,
+                        1 if enabled else 0,
+                        allocated_budget,
+                        allocated_budget,
+                        now,
+                        target_pct,
+                    ),
                 )
             else:
                 delta = allocated_budget - float(existing["allocated_budget"])
@@ -198,10 +214,19 @@ class TradingStore:
                         enabled = ?,
                         allocated_budget = ?,
                         available_cash = ?,
+                        target_pct = COALESCE(?, target_pct),
                         updated_at = ?
                     WHERE strategy_id = ?
                     """,
-                    (strategy_type, 1 if enabled else 0, allocated_budget, new_available, now, strategy_id),
+                    (
+                        strategy_type,
+                        1 if enabled else 0,
+                        allocated_budget,
+                        new_available,
+                        target_pct,
+                        now,
+                        strategy_id,
+                    ),
                 )
 
             row = conn.execute(
@@ -240,6 +265,29 @@ class TradingStore:
             ).fetchone()
             assert row is not None
             return dict(row)
+
+    def apply_rebalanced_budgets(self, allocations: list[dict[str, Any]]) -> None:
+        """Schreibt die neu berechneten Ziel-Budgets und freien Kassen atomar in SQLite."""
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            for item in allocations:
+                conn.execute(
+                    """
+                    UPDATE strategy_wallets
+                    SET allocated_budget = ?,
+                        available_cash = ?,
+                        target_pct = COALESCE(?, target_pct),
+                        updated_at = ?
+                    WHERE strategy_id = ?
+                    """,
+                    (
+                        item["allocated_budget"],
+                        item["available_cash"],
+                        item.get("target_pct"),
+                        now,
+                        item["strategy_id"],
+                    ),
+                )
 
     def get_strategy_wallet(self, strategy_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -330,7 +378,6 @@ class TradingStore:
                 (float(row["available_cash"]) + release, reserved - release, now, strategy_id),
             )
 
-
     def record_signal(self, signal: Signal, strategy_name: str, executed: bool = False) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -356,6 +403,9 @@ class TradingStore:
     ) -> None:
         now = _utc_now_iso()
         resolved_strategy_id = strategy_id or extract_strategy_id_from_client_order_id(order.client_order_id)
+        closed_symbol: str | None = None
+        effective_strategy_id: str | None = None
+
         with self._connect() as conn:
             existing = conn.execute(
                 "SELECT status, strategy_id, reserved_amount FROM orders WHERE id = ?",
@@ -400,13 +450,16 @@ class TradingStore:
             )
 
             if effective_strategy_id and prev_status != order.status:
-                self._apply_order_status_to_wallet(
+                closed_symbol = self._apply_order_status_to_wallet(
                     conn=conn,
                     strategy_id=effective_strategy_id,
                     order=order,
                     reserved_amount=effective_reserved,
                     now=now,
                 )
+
+        if closed_symbol and effective_strategy_id and self.on_position_closed is not None:
+            self.on_position_closed(effective_strategy_id, closed_symbol)
 
     def _apply_order_status_to_wallet(
         self,
@@ -415,13 +468,13 @@ class TradingStore:
         order: Order,
         reserved_amount: float,
         now: str,
-    ) -> None:
+    ) -> str | None:
         wallet = conn.execute(
             "SELECT * FROM strategy_wallets WHERE strategy_id = ?",
             (strategy_id,),
         ).fetchone()
         if wallet is None:
-            return
+            return None
 
         status = order.status.lower()
         side = order.side.lower()
@@ -469,6 +522,7 @@ class TradingStore:
                     """,
                     (strategy_id, order.symbol, total_qty, new_avg, now),
                 )
+                return None
 
             elif side == "sell":
                 proceeds = fill_qty * fill_price
@@ -505,6 +559,9 @@ class TradingStore:
                     """,
                     (strategy_id, order.symbol, remaining_qty, new_avg, now),
                 )
+                if old_qty > 0 and remaining_qty == 0.0:
+                    return order.symbol
+                return None
 
         elif status in ("canceled", "expired", "rejected") and side == "buy" and reserved_amount > 0:
             reserved_now = float(wallet["reserved_cash"])
@@ -518,6 +575,8 @@ class TradingStore:
                 (float(wallet["available_cash"]) + release, reserved_now - release, now, strategy_id),
             )
             conn.execute("UPDATE orders SET reserved_amount = 0.0 WHERE id = ?", (order.id,))
+
+        return None
 
     def update_order_from_trade_update(self, order_payload: dict[str, Any]) -> None:
         order = Order.from_alpaca(order_payload)

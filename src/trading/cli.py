@@ -324,3 +324,21 @@ def budget(
         f"(frei verfügbar: {updated['available_cash']:.2f} $).",
         fg=typer.colors.GREEN,
     )
+
+@app.command()
+def rebalance(
+    config_file: Path = typer.Option(Path("config.toml"), "--config", "-c", help="Pfad zur config.toml"),
+) -> None:
+    """Gleicht alle aktiven Strategie-Budgets prozentual am Gesamtwert aus."""
+    controller = _init_controller(config_file)
+    results = controller.rebalance_budgets()
+    if not results:
+        typer.echo("Keine aktiven Strategien zum Ausgleichen vorhanden.")
+        return
+
+    typer.secho("Strategie-Budgets wurden ausgeglichen:", fg=typer.colors.GREEN)
+    for item in results:
+        typer.echo(
+            f"  {item['strategy_id']:<16} ({item['target_pct']:>5.1f}%) -> "
+            f"Ziel-Budget: {item['allocated_budget']:>8.2f} $ | Frei: {item['available_cash']:>8.2f} $"
+        )

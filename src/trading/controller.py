@@ -10,9 +10,9 @@ from trading.config import AppConfig
 from trading.models import Order, Position, Quote
 from trading.runner import Runner
 from trading.store import TradingStore
-from trading.strategies.sma_cross import SmaCrossStrategy
 from trading.trade_stream import AlpacaTradeStream
 from trading.runner import ManagedStrategy
+from trading.budget_controller import BudgetController
 
 from trading.strategies import create_strategy
 
@@ -25,6 +25,11 @@ class TradingController:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self.store = TradingStore(config.db_path)
+        self.budget_controller = BudgetController(config, self.store)
+
+    def rebalance_budgets(self) -> list[dict[str, Any]]:
+        self._sync_wallets()
+        return self.budget_controller.ausgleichen(reason="Manueller CLI-Ausgleich", force=True)
 
     async def fetch_account(self) -> dict[str, Any]:
         async with AlpacaRest(self.config) as rest:
