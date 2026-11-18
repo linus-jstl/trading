@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PAPER_BASE_URL: Final[str] = "https://paper-api.alpaca.markets"
-
+IEX_STREAM_URL: Final[str] = "wss://stream.data.alpaca.markets/v2/iex"
 
 class SecretsConfig(BaseSettings):
     model_config = SettingsConfigDict(
@@ -43,6 +43,10 @@ class AppConfig(BaseModel):
     @property
     def base_url(self) -> str:
         return PAPER_BASE_URL
+
+    @property
+    def stream_url(self) -> str:
+        return IEX_STREAM_URL
 
 
 def load_config(config_path: Path = Path("config.toml")) -> AppConfig:
