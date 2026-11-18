@@ -250,7 +250,7 @@ def stream(
             f"L: {bar.low:>8.2f} | C: {bar.close:>8.2f} | Vol: {bar.volume}"
         )
 
-    typer.echo(f"Starte IEX-Stream für Symbole: {', '.join(controller.config.symbols)} (Strg+C zum Beenden)...")
+    typer.echo(f"Starte IEX-Stream für Symbole: {', '.join(controller.config.all_symbols)} (Strg+C zum Beenden)...")
     try:
         asyncio.run(controller.stream_bars(on_bar=print_bar))
     except AlpacaStreamAuthError as exc:
@@ -266,9 +266,10 @@ def run(
 ) -> None:
     """Startet den automatischen Trading-Runner im Vordergrund (Beenden mit Strg+C)."""
     controller = _init_controller(config_file)
+    active_ids = [s.id for s in controller.config.strategies if s.enabled]
     typer.echo(
-        f"Starte Trading-Runner (Strategie: {controller.config.strategy.name}, "
-        f"Symbole: {', '.join(controller.config.symbols)})..."
+        f"Starte Trading-Runner (Strategien: {', '.join(active_ids) or 'keine'}, "
+        f"Symbole: {', '.join(controller.config.all_symbols)})..."
     )
     try:
         asyncio.run(controller.run_bot())
@@ -342,3 +343,20 @@ def rebalance(
             f"  {item['strategy_id']:<16} ({item['target_pct']:>5.1f}%) -> "
             f"Ziel-Budget: {item['allocated_budget']:>8.2f} $ | Frei: {item['available_cash']:>8.2f} $"
         )
+
+@app.command()
+def api(
+    config_file: Path = typer.Option(Path("config.toml"), "--config", "-c", help="Pfad zur config.toml"),
+) -> None:
+    """Startet nur die interne REST-API ohne Live-Trading-Runner."""
+    import uvicorn
+    from trading.api import create_app
+
+    controller = _init_controller(config_file)
+    typer.echo(f"Starte API auf http://{controller.config.api.host}:{controller.config.api.port} ...")
+    uvicorn.run(
+        create_app(controller),
+        host=controller.config.api.host,
+        port=controller.config.api.port,
+        log_level=controller.config.log_level.lower(),
+    )

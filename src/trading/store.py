@@ -205,28 +205,15 @@ class TradingStore:
                     ),
                 )
             else:
-                delta = allocated_budget - float(existing["allocated_budget"])
-                new_available = max(0.0, float(existing["available_cash"]) + delta)
                 conn.execute(
                     """
                     UPDATE strategy_wallets
                     SET strategy_type = ?,
-                        enabled = ?,
-                        allocated_budget = ?,
-                        available_cash = ?,
                         target_pct = COALESCE(?, target_pct),
                         updated_at = ?
                     WHERE strategy_id = ?
                     """,
-                    (
-                        strategy_type,
-                        1 if enabled else 0,
-                        allocated_budget,
-                        new_available,
-                        target_pct,
-                        now,
-                        strategy_id,
-                    ),
+                    (strategy_type, target_pct, now, strategy_id),
                 )
 
             row = conn.execute(
@@ -266,6 +253,39 @@ class TradingStore:
             assert row is not None
             return dict(row)
 
+    def set_strategy_enabled(self, strategy_id: str, enabled: bool) -> dict[str, Any]:
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM strategy_wallets WHERE strategy_id = ?",
+                (strategy_id,),
+            ).fetchone()
+            if existing is None:
+                raise KeyError(f"Unbekannte Strategie-ID: '{strategy_id}'")
+
+            conn.execute(
+                """
+                UPDATE strategy_wallets
+                SET enabled = ?, updated_at = ?
+                WHERE strategy_id = ?
+                """,
+                (1 if enabled else 0, now, strategy_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM strategy_wallets WHERE strategy_id = ?",
+                (strategy_id,),
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def get_recent_signals(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM signals ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+     
     def apply_rebalanced_budgets(self, allocations: list[dict[str, Any]]) -> None:
         """Schreibt die neu berechneten Ziel-Budgets und freien Kassen atomar in SQLite."""
         now = _utc_now_iso()

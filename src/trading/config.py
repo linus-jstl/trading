@@ -20,6 +20,13 @@ class SecretsConfig(BaseSettings):
 
     alpaca_api_key: SecretStr = Field(..., min_length=5)
     alpaca_api_secret: SecretStr = Field(..., min_length=5)
+    api_token: SecretStr | None = Field(default=None, min_length=16)
+
+class ApiConfig(BaseModel):
+    enabled: bool = True
+    host: str = "127.0.0.1"
+    port: int = Field(8000, ge=1, le=65535)
+    cors_origins: list[str] = Field(default_factory=lambda: ["*"])
 
 class BudgetControllerConfig(BaseModel):
     enabled: bool = False
@@ -56,6 +63,15 @@ class AppConfig(BaseModel):
     strategies: list[StrategyInstanceConfig] = Field(default_factory=list)
     secrets: SecretsConfig
     budget_controller: BudgetControllerConfig = Field(default_factory=BudgetControllerConfig)
+    api: ApiConfig = Field(default_factory=ApiConfig)
+
+    @model_validator(mode="after")
+    def validate_api_security(self) -> "AppConfig":
+        if self.api.enabled and self.secrets.api_token is None:
+            raise ValueError(
+                "API ist aktiviert ([api] enabled = true), aber 'API_TOKEN' fehlt in der .env-Datei."
+            )
+        return self
 
     @model_validator(mode="before")
     @classmethod

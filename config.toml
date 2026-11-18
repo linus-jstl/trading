@@ -29,3 +29,9 @@ symbols = ["AAPL"]
 order_qty = 1
 max_position_qty = 5
 params = { drop_pct = 0.005, take_profit_pct = 0.01 }
+
+[api]
+enabled = true
+host = "127.0.0.1"
+port = 8000
+cors_origins = ["*"]

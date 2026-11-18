@@ -29,7 +29,7 @@ class TradingController:
 
     def rebalance_budgets(self) -> list[dict[str, Any]]:
         self._sync_wallets()
-        return self.budget_controller.ausgleichen(reason="Manueller CLI-Ausgleich", force=True)
+        return self.budget_controller.rebalance(reason="Manueller CLI-Ausgleich", force=True)
 
     async def fetch_account(self) -> dict[str, Any]:
         async with AlpacaRest(self.config) as rest:
@@ -140,6 +140,19 @@ class TradingController:
         )
         return updated
 
+    def toggle_strategy(self, strategy_id: str, enabled: bool) -> dict[str, Any]:
+        self._sync_wallets()
+        updated = self.store.set_strategy_enabled(strategy_id, enabled)
+        state_text = "aktiviert" if enabled else "deaktiviert"
+        self.store.record_event(
+            "STRATEGY_TOGGLED",
+            f"Strategie '{strategy_id}' wurde per Steuerung {state_text}.",
+        )
+        return updated
+
+    def fetch_signals(self, limit: int = 20) -> list[dict[str, Any]]:
+        return self.store.get_recent_signals(limit=limit)
+
     async def run_bot(self) -> None:
         self._sync_wallets()
         managed_strategies: list[ManagedStrategy] = []
@@ -160,10 +173,29 @@ class TradingController:
         )
 
         async with AlpacaRest(self.config) as rest:
-            runner = Runner(self.config, rest, managed_strategies, self.store)
+            runner = Runner(self.config, rest, managed_strategies, self.store, budget_controller=self.budget_controller)
             market_stream = AlpacaStream(self.config, on_bar=runner.handle_bar)
             trade_stream = AlpacaTradeStream(self.config, store=self.store)
 
+            tasks: list[asyncio.Future[Any] | asyncio.Task[Any]] = [
+                asyncio.create_task(market_stream.run()),
+                asyncio.create_task(trade_stream.run()),
+            ]
+
+            api_server: Any = None
+            if self.config.api.enabled:
+                import uvicorn
+                from trading.api import create_app
+
+                uvi_config = uvicorn.Config(
+                    create_app(self),
+                    host=self.config.api.host,
+                    port=self.config.api.port,
+                    log_level=self.config.log_level.lower(),
+                )
+                api_server = uvicorn.Server(uvi_config)
+                api_server.install_signal_handlers = lambda: None  
+                tasks.append(asyncio.create_task(api_server.serve()))
             loop = asyncio.get_running_loop()
             
             def _request_shutdown() -> None:

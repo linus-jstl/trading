@@ -101,7 +101,11 @@ class Runner:
         strat_cfg = managed.config
         strategy = managed.instance
         strategy_id = strat_cfg.id
-
+        wallet = self._store.get_strategy_wallet(strategy_id)
+        if wallet is not None and not bool(wallet["enabled"]):
+            logger.debug("[%s] Strategie ist deaktiviert – Bar wird übersprungen.", strategy_id)
+            return None
+        
         strat_pos = self._store.get_strategy_position(strategy_id, bar.symbol)
         strat_qty = float(strat_pos["qty"])
 
